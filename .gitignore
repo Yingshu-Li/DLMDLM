@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Training artifacts
+output/
+outputs/
+wandb/
+checkpoints/
+
+# Environment
+.env
+venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Claude Code metadata
+.claude/
+
+# Temp
+temp/
+*.tmp
