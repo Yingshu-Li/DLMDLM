@@ -1,4 +1,4 @@
-import copy, math, torch, numpy, os, random
+import copy, math, torch, numpy, os, random, re
 from io import BytesIO
 from typing import BinaryIO
 from PIL import Image
@@ -11,8 +11,44 @@ from datasets import load_dataset
 import warnings
 import torch.nn.functional as F
 from transformers.utils import logging
+from models.image_processing_dimple import smart_resize
 
 logger = logging.get_logger("dimple." + __name__)
+
+
+def _get_image_grid_thw(image_path, image_processor):
+    """Compute image_grid_thw from image dimensions only, without loading pixel data."""
+    with Image.open(image_path) as img:
+        width, height = img.size
+
+    # Apply the same size constraints as _preprocess_image
+    max_pixels = getattr(image_processor, "max_pixels", 768 * 768)
+    min_pixels = getattr(image_processor, "min_pixels", 32 * 32)
+
+    if (width * height) > max_pixels:
+        resize_factor = math.sqrt(max_pixels / (width * height))
+        width, height = int(width * resize_factor), int(height * resize_factor)
+    if (width * height) < min_pixels:
+        resize_factor = math.sqrt(min_pixels / (width * height))
+        width, height = int(width * resize_factor), int(height * resize_factor)
+    if min(width, height) < 28:
+        width, height = max(width, 28), max(height, 28)
+    if width / height > 200:
+        width, height = height * 180, height
+    if height / width > 200:
+        width, height = width, width * 180
+
+    # smart_resize: align to factor grid
+    patch_size = getattr(image_processor, "patch_size", 14)
+    merge_size = getattr(image_processor, "merge_size", 2)
+    factor = patch_size * merge_size
+    resized_height, resized_width = smart_resize(
+        height, width,
+        factor=factor,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+    return (1, resized_height // patch_size, resized_width // patch_size)
 
 def _regularize_images(images: list["ImageInput"], **kwargs) -> dict[str, list["ImageObject"]]:
     r"""Regularize images to avoid error. Including reading and pre-processing."""
@@ -91,6 +127,56 @@ def random_exp_dynamic_padding(n: int) -> int:
     lower_bound = n + 1
     return random.randint(lower_bound, upper_bound)
 
+def _find_core_token_mask(content, core_findings, tokenizer):
+    """
+    Returns (ids, mask_vals) where mask_vals[i] is 2 for core finding tokens, 1 otherwise.
+
+    Algorithm:
+    1. Tokenize full content once (exact BPE, no boundary issues)
+    2. Build char offsets via cumulative single-token decode
+    3. For each core_finding, find each word's char position in text
+    4. Token is core if its char range overlaps any core word's char range
+    """
+    ids = tokenizer.encode(content, add_special_tokens=False)
+
+    # Build character offsets by decoding each token individually
+    offsets = []
+    pos = 0
+    for tok_id in ids:
+        tok_text = tokenizer.decode([tok_id])
+        offsets.append((pos, pos + len(tok_text)))
+        pos += len(tok_text)
+
+    # Reconstruct full decoded text for char-range matching
+    decoded_full = tokenizer.decode(ids)
+
+    # Find char ranges for each word in each core_finding
+    core_word_ranges = []
+    for cf in core_findings:
+        cf_words = cf.split()
+        search_start = 0
+        for word in cf_words:
+            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            match = pattern.search(decoded_full, search_start)
+            if match:
+                core_word_ranges.append((match.start(), match.end()))
+                search_start = match.end()
+            else:
+                # Fallback: search from beginning
+                match = pattern.search(decoded_full)
+                if match:
+                    core_word_ranges.append((match.start(), match.end()))
+                    search_start = match.end()
+
+    # Map tokens: core if char range overlaps any core word range
+    mask_vals = []
+    for ts, te in offsets:
+        is_core = any(ts < we and te > ws for ws, we in core_word_ranges)
+        mask_vals.append(2 if is_core else 1)
+
+    return ids, mask_vals
+
+
 class CustomizedDataProcessor:
 
     def __init__(
@@ -105,6 +191,7 @@ class CustomizedDataProcessor:
         answer_padding_strategy = "fixed",
         max_seq_length = -1,
         only_text = False,
+        image_folder = "",
     ):
         self.tokenizer = tokenizer
         self.image_processor = image_processor
@@ -116,6 +203,7 @@ class CustomizedDataProcessor:
         self.answer_padding_strategy = answer_padding_strategy
         self.max_seq_length = max_seq_length
         self.text_only = only_text
+        self.image_folder = image_folder
 
     def gen_2d_attention_mask(self, cut_offs):
         attn_mask = []
@@ -137,6 +225,9 @@ class CustomizedDataProcessor:
 
         merge_length: int = getattr(self.image_processor, "merge_size") ** 2
 
+        if self.image_folder:
+            item["images"] = [os.path.join(self.image_folder, img) for img in item["images"]]
+
         if self.text_only:
             logger.warning_once("text_only is set to True, so images will be ignored.")
             item["images"] = []
@@ -146,14 +237,11 @@ class CustomizedDataProcessor:
                 item["messages"][m_idx]["content"] = content
 
         if len(item["images"]) != 0:
-            images = _regularize_images(
-                item["images"],
-                image_max_pixels=getattr(self.image_processor, "max_pixels", 768 * 768),
-                image_min_pixels=getattr(self.image_processor, "min_pixels", 32 * 32),
-            )["images"]
-            image_grid_thw = self.image_processor(images, return_tensors="pt")["image_grid_thw"]
+            image_grid_thw = torch.tensor([
+                _get_image_grid_thw(img_path, self.image_processor)
+                for img_path in item["images"]
+            ])
         else:
-            images = []
             image_grid_thw = None
 
         image_idx = 0
@@ -196,40 +284,74 @@ class CustomizedDataProcessor:
 
             elif role == "assistant":
                 formatted_content = f"{content}"
+
+                # Check for core_findings to build boosted mask values
+                item_core_findings = item.get("core_findings", None)
+                has_core = item_core_findings and len(item_core_findings) > 0
+
+                if has_core:
+                    core_ids, core_mask_vals = _find_core_token_mask(
+                        formatted_content, item_core_findings, self.tokenizer)
+                else:
+                    core_ids = None
+                    core_mask_vals = None
+
                 if self.answer_padding_strategy == "fixed":
                     if self.ans_seq_length > 0:
-                        ids = self.tokenizer.encode(
-                            formatted_content, 
-                            add_special_tokens=False,
-                            padding = "max_length",
-                            truncation = True,
-                            max_length = self.ans_seq_length,
-                            padding_side = "right",
-                            )
+                        if core_ids is not None:
+                            # Truncate/pad manually to preserve mask_vals alignment
+                            ids = core_ids[:self.ans_seq_length]
+                            m_vals = core_mask_vals[:self.ans_seq_length]
+                            pad_len = self.ans_seq_length - len(ids)
+                            if pad_len > 0:
+                                ids = ids + [self.tokenizer.pad_token_id] * pad_len
+                                m_vals = m_vals + [1] * pad_len
+                        else:
+                            ids = self.tokenizer.encode(
+                                formatted_content,
+                                add_special_tokens=False,
+                                padding = "max_length",
+                                truncation = True,
+                                max_length = self.ans_seq_length,
+                                padding_side = "right",
+                                )
+                            m_vals = [1] * len(ids)
                     else:
                         logger.warning_once("ans_seq_length is not set, so no padding and truncation will be applied.")
-                        ids = self.tokenizer.encode(formatted_content, add_special_tokens=False)
+                        if core_ids is not None:
+                            ids = core_ids
+                            m_vals = core_mask_vals
+                        else:
+                            ids = self.tokenizer.encode(formatted_content, add_special_tokens=False)
+                            m_vals = [1] * len(ids)
                 elif self.answer_padding_strategy == "dynamic":
-                    ids = self.tokenizer.encode(
-                        formatted_content, 
-                        add_special_tokens=False,
-                        padding = False,
-                        truncation = False,
-                    )
+                    if core_ids is not None:
+                        ids = core_ids
+                        m_vals = core_mask_vals
+                    else:
+                        ids = self.tokenizer.encode(
+                            formatted_content,
+                            add_special_tokens=False,
+                            padding = False,
+                            truncation = False,
+                        )
+                        m_vals = [1] * len(ids)
                     dynamic_length = random_exp_dynamic_padding(len(ids))
-                    ids = ids + [self.tokenizer.pad_token_id for _ in range(dynamic_length - len(ids))]
+                    pad_len = dynamic_length - len(ids)
+                    ids = ids + [self.tokenizer.pad_token_id] * pad_len
+                    m_vals = m_vals + [1] * pad_len
                 else:
                     raise ValueError(f"Unsupported answer padding strategy: {self.answer_padding_strategy}")
 
                 labels.append(deepcopy(ids))
-                mask_locations.append([1] * len(ids))
+                mask_locations.append(m_vals)
                 input_ids.append(ids)
 
 
             else:
                 raise NotImplementedError("Unexpected role: {}".format(role))
 
-        if len(images) != image_idx:
+        if len(item["images"]) != image_idx:
             raise ValueError(f"The number of images does not match the number of {self.image_placeholder} tokens.")
 
         input_ids = sum(input_ids, [])
@@ -293,9 +415,10 @@ class CustomizedDataCollator(DataCollatorForSeq2Seq):
         assert torch.allclose(features_ip_lb["attention_mask"], features_ip_ms["attention_mask"])
         inputs.update(features_ip_lb)
         mask_locations = features_ip_ms["labels"].clone()
-        mask_locations = torch.where(mask_locations == 1, 1, 0)
+        mask_locations = torch.clamp(mask_locations, min=0, max=2)  # -100 padding → 0
         if self.need_mask_location:
-            inputs["mask_locations"] = mask_locations.bool()
+            inputs["mask_locations"] = (mask_locations >= 1).bool()
+            inputs["core_mask_locations"] = (mask_locations == 2).bool()
 
         inputs["position_ids"], inputs["rope_deltas"] = self.position_ids_function(
             inputs["input_ids"],
@@ -335,34 +458,26 @@ def load_llava_alignment_dataset(split: str, **kwargs):
     else:
         raise ValueError(f"Unsupported split: {split}")
 
-def load_llava_next_dataset(seed, shuffle = True, shard = False):
+def load_llava_next_dataset(seed, shuffle = True, shard = False, data_path = ""):
+    default_path = "/your/path/to/llava_next_train.json"
+    default_shard_path = "/your/path/to/llava_next_train_shards/*.json"
+    file_path = data_path if data_path else default_path
+
     if shard:
         logger.warning_once("shard is set to True, so the dataset will be loaded in streaming mode.")
         assert shuffle, "shard should be used with shuffle"
-    else:
-        pass
-
-    if shard:
-
+        shard_path = data_path if data_path else default_shard_path
         return load_dataset(
-                "json", 
-                data_files="/your/path/to/llava_next_train_shards/*.json", 
+                "json",
+                data_files=shard_path,
                 split="train",
                 streaming = True
             ).shuffle(seed=seed, buffer_size=65536)
     else:
+        dataset = load_dataset("json", data_files=file_path, split="train")
         if shuffle:
-            return load_dataset(
-                "json",
-                data_files="/your/path/to/llava_next_train.json",
-                streaming=True
-            )["train"].shuffle(seed=seed, buffer_size=65536)
-        else:
-            return load_dataset(
-                "json",
-                data_files="/your/path/to/llava_next_train.json",
-                streaming=True
-            )["train"]
+            dataset = dataset.shuffle(seed=seed)
+        return dataset
 
 def from_llava_format_2_qwen_format(item):
     new_item = []

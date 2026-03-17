@@ -23,6 +23,7 @@ output/
 outputs/
 wandb/
 checkpoints/
+eval_output/
 
 # Environment
 .env

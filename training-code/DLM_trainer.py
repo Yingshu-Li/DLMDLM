@@ -38,8 +38,15 @@ class DLMTrainer(Trainer):
     def transition(self, inputs, sigma, mask_token_id):
         x_0 = inputs['input_ids']
         maskable_mask = inputs['mask_locations']
+        core_mask = inputs.get('core_mask_locations', None)
 
-        move_chance = sigma
+        boost = self.dlm_args.core_findings_boost
+        if core_mask is not None and boost != 1.0:
+            move_chance = sigma.expand_as(x_0).clone()
+            move_chance = torch.where(core_mask, torch.clamp(move_chance * boost, max=1.0), move_chance)
+        else:
+            move_chance = sigma
+
         move_indices = (torch.rand(*x_0.shape, device=x_0.device) < move_chance) & maskable_mask
         x_t = torch.where(move_indices, mask_token_id, x_0)
 
@@ -54,9 +61,16 @@ class DLMTrainer(Trainer):
 
         x_0 = inputs['input_ids']
         maskable_mask = inputs['mask_locations']
+        core_mask = inputs.get('core_mask_locations', None)
 
-        move_chance = sigma
-        random_mask = torch.rand(*x_0.shape, device=x_0.device) < move_chance
+        boost = self.dlm_args.core_findings_boost
+        if core_mask is not None and boost != 1.0:
+            chance = sigma.expand_as(x_0).clone()
+            chance = torch.where(core_mask, torch.clamp(chance * boost, max=1.0), chance)
+            random_mask = torch.rand(*x_0.shape, device=x_0.device) < chance
+        else:
+            random_mask = torch.rand(*x_0.shape, device=x_0.device) < sigma
+
         move_indices_prime = (random_mask) & maskable_mask
         move_indices_dual = (~random_mask) & maskable_mask
         move_indices = torch.cat([move_indices_prime, move_indices_dual], dim=0)
@@ -68,12 +82,14 @@ class DLMTrainer(Trainer):
         inputs["attention_mask"] = self.repeat_tensor_independent(inputs["attention_mask"], repeats = 2, dim=0)
         inputs["labels"] = self.repeat_tensor_independent(inputs["labels"], repeats = 2, dim=0)
         inputs["mask_locations"] = self.repeat_tensor_independent(inputs["mask_locations"], repeats = 2, dim=0)
+        if core_mask is not None:
+            inputs["core_mask_locations"] = self.repeat_tensor_independent(inputs["core_mask_locations"], repeats = 2, dim=0)
         inputs["position_ids"] = self.repeat_tensor_independent(inputs["position_ids"], repeats = 2, dim=1)
         inputs["rope_deltas"] = self.repeat_tensor_independent(inputs["rope_deltas"], repeats = 2, dim=0)
 
         inputs["input_ids"] = torch.where(move_indices, mask_token_id, inputs["input_ids"])
 
-        return inputs, self.repeat_tensor_independent(sigma, repeats = 2, dim=0) 
+        return inputs, self.repeat_tensor_independent(sigma, repeats = 2, dim=0)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         

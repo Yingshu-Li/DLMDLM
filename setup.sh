@@ -14,14 +14,15 @@ echo "Working directory: $SCRIPT_DIR"
 echo ""
 echo "[1/5] Installing core dependencies..."
 pip install "torch>=2.5.1" "torchvision>=0.20.1" --index-url https://download.pytorch.org/whl/cu124
-pip install "transformers>=4.46.2"
+pip install transformers==4.57.1
 pip install "accelerate>=1.6.0"
 pip install deepspeed
 
 # ---------- 2. Training dependencies ----------
 echo ""
 echo "[2/5] Installing training dependencies..."
-pip install wandb datasets Pillow
+pip install wandb datasets Pillow "peft>=0.12.0"
+pip install evaluate rouge_score nltk
 
 # ---------- 3. Demo dependencies ----------
 echo ""
@@ -42,6 +43,7 @@ python -c "import accelerate; print(f'  Accelerate {accelerate.__version__}')"
 python -c "import deepspeed; print(f'  DeepSpeed {deepspeed.__version__}')"
 python -c "import lmms_eval; print('  lmms-eval OK')"
 python -c "import wandb; print(f'  wandb {wandb.__version__}')"
+python -c "import peft; print(f'  peft {peft.__version__}')"
 python -c "import gradio; print(f'  Gradio {gradio.__version__}')"
 
 echo ""

@@ -2,6 +2,7 @@
 from typing import Any, Optional, Union
 from dataclasses import asdict, dataclass, field, fields
 
+
 @dataclass
 class DLMTrainingArguments:
     mask_token_id: int = field(
@@ -38,5 +39,11 @@ class DLMTrainingArguments:
         default=False,
         metadata={
             "help": "Whether the MLLM shift the labels"
+        },
+    )
+    core_findings_boost: Optional[float] = field(
+        default=1.0,
+        metadata={
+            "help": "Multiplicative boost for core findings mask probability (1.0 = no boost)"
         },
     )

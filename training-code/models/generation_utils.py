@@ -581,17 +581,18 @@ class DimpleGenerationMixin:
 
         input_ids = generation_tokens_hook_func(None, input_ids, None)
 
-        num_total_mask = (input_ids == mask_token_id).sum()
+        # Use attention_mask to avoid counting padding tokens as masks
+        attention_mask_bool = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
+        num_total_mask = ((input_ids == mask_token_id) & attention_mask_bool).sum(dim=1)  # shape (bs,)
 
         # this allows user-defined token control of the intermediate steps
         for i in range(steps):
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
             x = model_inputs.pop("input_ids").clone()
-            mask_index = (x == mask_token_id)
             outputs = self(x, **model_inputs)
 
             model_kwargs = self._update_model_kwargs_for_generation(outputs, model_kwargs)
-            
+
             logits = outputs.logits
             assert torch.all(x[:,0] != mask_token_id), "The first token should not be a mask token"
             logits = torch.cat([logits[:,:1], logits[:, :-1]], dim=1)
@@ -599,132 +600,139 @@ class DimpleGenerationMixin:
             # this allows user-defined logits control of the intermediate steps
             logits = generation_logits_hook_func(i, x, logits)
 
-            mask_logits = logits[mask_index]
+            # Per-sample unmask loop (supports batch_size > 1)
+            # When using cache, x may be shorter (answer-only); slice attention_mask to match
+            if x.shape[1] < attention_mask_bool.shape[1]:
+                attn_mask_x = attention_mask_bool[:, -x.shape[1]:]
+            else:
+                attn_mask_x = attention_mask_bool
+            bs = x.shape[0]
+            for b in range(bs):
+                mask_b = (x[b] == mask_token_id) & attn_mask_x[b]
+                if not mask_b.any():
+                    continue
 
-            if decoding_pipeline == 'dream':
-                # raise NotImplementedError("Dream decoding pipeline is copied from the original code.")
-                t = timesteps[i]
-                s = timesteps[i + 1]
-            
-                if alg == 'origin':
-                    p_transfer = 1 - s / t if i < steps - 1 else 1
-                    x0 = torch.zeros_like(x[mask_index], device=self.device, dtype=torch.long) + mask_token_id
-                    transfer_index_t_s = torch.rand(*x0.shape, device=self.device) < p_transfer
-                    _, x0[transfer_index_t_s]= sample_tokens(mask_logits[transfer_index_t_s], temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = False)
-                    x[mask_index] = x0.clone()
-                elif alg == 'autoregressive':
-                    x0 = torch.zeros_like(x[mask_index], device=self.device, dtype=torch.long) + mask_token_id
-                    transfer_index_t_s = torch.zeros(*x.shape, device=self.device, dtype=torch.bool)
-                    transfer_index_t_s[torch.arange(x.shape[0]), mask_index.max(dim = 1)[1]] = True
-                    mask_transfer_index_t_s = transfer_index_t_s[mask_index]
-                    _, x0[mask_transfer_index_t_s]= sample_tokens(mask_logits[mask_transfer_index_t_s], temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = False)
-                    x[mask_index] = x0.clone()
-                else:
-                    if alg == 'maskgit_plus':
-                        confidence, x0 = sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = False)
-                    elif alg == 'topk_margin':
-                        confidence, x0 = sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, margin_confidence=True, use_original_confidence = False)
-                    elif alg == 'entropy':
-                        confidence, x0 = sample_tokens(mask_logits, temperature, top_p=top_p, top_k=top_k, neg_entropy=True, use_original_confidence = False)
-                    else:
-                        raise RuntimeError(f"Unknown alg: {alg}")
-                    num_mask_token = mask_index.sum()
-                    number_transfer_tokens = int(num_mask_token * (1 - s / t)) if i < steps - 1 else num_mask_token
-                    if number_transfer_tokens > 0:
-                        if alg_temp is None or alg_temp == 0:
-                            _, transfer_index = torch.topk(confidence, number_transfer_tokens)
-                        else:
-                            confidence = confidence / alg_temp
-                            confidence = F.softmax(confidence, dim=-1)
-                            transfer_index = torch.multinomial(confidence, num_samples=number_transfer_tokens)
-                        x0_ = torch.zeros_like(x0, device=self.device, dtype=torch.long) + mask_token_id
-                        x0_[transfer_index] = x0[transfer_index].clone()
-                        x[mask_index] = x0_
+                mask_logits_b = logits[b][mask_b]  # (num_mask_b, vocab)
 
-            elif decoding_pipeline == 'dim':
-
-                if alg == 'origin':
-                    confidence, x0= sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = use_original_confidence)
-                elif alg == 'origin-ratio':
-                    confidence, x0= sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = use_original_confidence)
-                elif alg == 'autoregressive':
-                    confidence, x0= sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = use_original_confidence)
-                elif alg == 'maskgit_plus':
-                    confidence, x0 = sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence = use_original_confidence)
-                elif alg == 'topk_margin':
-                    confidence, x0 = sample_tokens(mask_logits, temperature=temperature, top_p=top_p, top_k=top_k, margin_confidence=True, use_original_confidence = use_original_confidence)
-                elif alg == 'entropy':
-                    confidence, x0 = sample_tokens(mask_logits, temperature, top_p=top_p, top_k=top_k, neg_entropy=True, use_original_confidence = use_original_confidence)
-                else:
-                    raise RuntimeError(f"Unknown alg: {alg}")
-
-                p_threshold_transfer_index_sum = 0
-                if alg_p_threshold is not None and alg_p_threshold > 0:
-                    if i == steps - 1:
-                        # all tokens should be transfered
-                        transfer_index = torch.ones_like(confidence, device=self.device, dtype=torch.bool)
-                    else:
-                        transfer_index = confidence > alg_p_threshold
-                    p_threshold_transfer_index_sum = transfer_index.sum()
-                    if p_threshold_transfer_index_sum == 0:
-                        pass
-                    else:
-                        logger.debug(f"p threshold is activated, make transfer")
-                        x0_ = torch.zeros_like(x0, device=self.device, dtype=torch.long) + mask_token_id
-                        x0_[transfer_index] = x0[transfer_index].clone()
-                        x[mask_index] = x0_.clone()
-                else:
-                    pass
-
-                if p_threshold_transfer_index_sum == 0:
-
-                    num_cur_mask = mask_index.sum()
-                    ratio_cur_mask = num_cur_mask / num_total_mask
-                    if ratio_cur_mask <= timesteps[-1]:
-                        raise ValueError(f"ratio_cur_mask {ratio_cur_mask} should be larger than timesteps[-1] {timesteps[-1]}")
-                    
-                    valid_s_indices = (timesteps < ratio_cur_mask).nonzero(as_tuple=True)[0]
-                    s_idx_start = max(valid_s_indices.min().item(), i + 1)
-                    t = ratio_cur_mask
-                    for s_idx in range(s_idx_start, steps + 1):
-                        s = timesteps[s_idx]
-                        number_transfer_tokens = int(num_cur_mask * (1 - s / t)) if s > timesteps[-1] else num_cur_mask
-                        if number_transfer_tokens >= 1:
-                            break
-                        else:
-                            continue
+                if decoding_pipeline == 'dream':
+                    t = timesteps[i]
+                    s = timesteps[i + 1]
 
                     if alg == 'origin':
-                        x0_ = torch.zeros_like(x[mask_index], device=self.device, dtype=torch.long) + mask_token_id
-                        transfer_index_t_s = torch.randperm(x0_.shape[0])[:number_transfer_tokens]
-                        x0_[transfer_index_t_s]= x0[transfer_index_t_s].clone()
-                        x[mask_index] = x0_.clone()
-                    elif alg == 'origin-ratio':
-                        p_transfer = 1 - s / t if s > timesteps[-1] else 1
-                        x0_ = torch.zeros_like(x[mask_index], device=self.device, dtype=torch.long) + mask_token_id
-                        transfer_index_t_s = torch.rand(*x0_.shape, device=self.device) < p_transfer
-                        x0_[transfer_index_t_s]= x0[transfer_index_t_s].clone()
-                        x[mask_index] = x0_.clone()
+                        p_transfer = 1 - s / t if i < steps - 1 else 1
+                        x0_b = torch.full_like(x[b][mask_b], mask_token_id, device=self.device, dtype=torch.long)
+                        transfer_index_t_s = torch.rand(*x0_b.shape, device=self.device) < p_transfer
+                        _, x0_b[transfer_index_t_s] = sample_tokens(mask_logits_b[transfer_index_t_s], temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=False)
+                        x[b][mask_b] = x0_b.clone()
                     elif alg == 'autoregressive':
-                        x0_ = torch.zeros_like(x[mask_index], device=self.device, dtype=torch.long) + mask_token_id
-                        transfer_index_t_s = torch.zeros(*x.shape, device=self.device, dtype=torch.bool)
-                        transfer_index_t_s[torch.arange(x.shape[0]), mask_index.max(dim = 1)[1]] = True
-                        mask_transfer_index_t_s = transfer_index_t_s[mask_index]
-                        x0_[mask_transfer_index_t_s]= x0[mask_transfer_index_t_s].clone()
-                        x[mask_index] = x0_.clone()
-                    elif alg in ['maskgit_plus', 'topk_margin', 'entropy']:
-                        assert number_transfer_tokens > 0, f"number_transfer_tokens {number_transfer_tokens} should be larger than 0"
-                        if alg_temp is None or alg_temp == 0:
-                            _, transfer_index = torch.topk(confidence, number_transfer_tokens)
+                        x0_b = torch.full_like(x[b][mask_b], mask_token_id, device=self.device, dtype=torch.long)
+                        # Unmask only the first mask position (left-to-right)
+                        _, x0_b[0] = sample_tokens(mask_logits_b[0:1], temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=False)
+                        x[b][mask_b] = x0_b.clone()
+                    else:
+                        if alg == 'maskgit_plus':
+                            confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=False)
+                        elif alg == 'topk_margin':
+                            confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, margin_confidence=True, use_original_confidence=False)
+                        elif alg == 'entropy':
+                            confidence_b, x0_b = sample_tokens(mask_logits_b, temperature, top_p=top_p, top_k=top_k, neg_entropy=True, use_original_confidence=False)
                         else:
-                            confidence = confidence / alg_temp
-                            confidence = F.softmax(confidence, dim=-1)
-                            transfer_index = torch.multinomial(confidence, num_samples=number_transfer_tokens)
-                        x0_ = torch.zeros_like(x0, device=self.device, dtype=torch.long) + mask_token_id
-                        x0_[transfer_index] = x0[transfer_index].clone()
-                        x[mask_index] = x0_.clone()
-            else:
-                raise ValueError(f"Unknown decoding pipeline: {decoding_pipeline}")
+                            raise RuntimeError(f"Unknown alg: {alg}")
+                        num_mask_b = mask_b.sum()
+                        number_transfer_tokens = int(num_mask_b * (1 - s / t)) if i < steps - 1 else num_mask_b.item()
+                        if number_transfer_tokens > 0:
+                            if alg_temp is None or alg_temp == 0:
+                                _, transfer_index = torch.topk(confidence_b, number_transfer_tokens)
+                            else:
+                                conf = confidence_b / alg_temp
+                                conf = F.softmax(conf, dim=-1)
+                                transfer_index = torch.multinomial(conf, num_samples=number_transfer_tokens)
+                            x0_tmp = torch.full_like(x0_b, mask_token_id, device=self.device, dtype=torch.long)
+                            x0_tmp[transfer_index] = x0_b[transfer_index].clone()
+                            x[b][mask_b] = x0_tmp
+
+                elif decoding_pipeline == 'dim':
+
+                    if alg == 'origin':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=use_original_confidence)
+                    elif alg == 'origin-ratio':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=use_original_confidence)
+                    elif alg == 'autoregressive':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=use_original_confidence)
+                    elif alg == 'maskgit_plus':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, use_original_confidence=use_original_confidence)
+                    elif alg == 'topk_margin':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature=temperature, top_p=top_p, top_k=top_k, margin_confidence=True, use_original_confidence=use_original_confidence)
+                    elif alg == 'entropy':
+                        confidence_b, x0_b = sample_tokens(mask_logits_b, temperature, top_p=top_p, top_k=top_k, neg_entropy=True, use_original_confidence=use_original_confidence)
+                    else:
+                        raise RuntimeError(f"Unknown alg: {alg}")
+
+                    p_threshold_transfer_sum_b = 0
+                    if alg_p_threshold is not None and alg_p_threshold > 0:
+                        if i == steps - 1:
+                            # all tokens should be transfered
+                            transfer_index_b = torch.ones_like(confidence_b, device=self.device, dtype=torch.bool)
+                        else:
+                            transfer_index_b = confidence_b > alg_p_threshold
+                        p_threshold_transfer_sum_b = transfer_index_b.sum().item()
+                        if p_threshold_transfer_sum_b == 0:
+                            pass
+                        else:
+                            logger.debug(f"p threshold is activated, make transfer")
+                            x0_tmp = torch.full_like(x0_b, mask_token_id, device=self.device, dtype=torch.long)
+                            x0_tmp[transfer_index_b] = x0_b[transfer_index_b].clone()
+                            x[b][mask_b] = x0_tmp.clone()
+                    else:
+                        pass
+
+                    if p_threshold_transfer_sum_b == 0:
+
+                        num_cur_mask_b = mask_b.sum()
+                        ratio_cur_mask_b = num_cur_mask_b / num_total_mask[b]
+                        if ratio_cur_mask_b <= timesteps[-1]:
+                            raise ValueError(f"ratio_cur_mask {ratio_cur_mask_b} should be larger than timesteps[-1] {timesteps[-1]}")
+
+                        valid_s_indices = (timesteps < ratio_cur_mask_b).nonzero(as_tuple=True)[0]
+                        s_idx_start = max(valid_s_indices.min().item(), i + 1)
+                        t = ratio_cur_mask_b
+                        for s_idx in range(s_idx_start, steps + 1):
+                            s = timesteps[s_idx]
+                            number_transfer_tokens = int(num_cur_mask_b * (1 - s / t)) if s > timesteps[-1] else num_cur_mask_b.item()
+                            if number_transfer_tokens >= 1:
+                                break
+                            else:
+                                continue
+
+                        if alg == 'origin':
+                            x0_tmp = torch.full_like(x[b][mask_b], mask_token_id, device=self.device, dtype=torch.long)
+                            transfer_index_t_s = torch.randperm(x0_tmp.shape[0], device=self.device)[:number_transfer_tokens]
+                            x0_tmp[transfer_index_t_s] = x0_b[transfer_index_t_s].clone()
+                            x[b][mask_b] = x0_tmp.clone()
+                        elif alg == 'origin-ratio':
+                            p_transfer = 1 - s / t if s > timesteps[-1] else 1
+                            x0_tmp = torch.full_like(x[b][mask_b], mask_token_id, device=self.device, dtype=torch.long)
+                            transfer_index_t_s = torch.rand(*x0_tmp.shape, device=self.device) < p_transfer
+                            x0_tmp[transfer_index_t_s] = x0_b[transfer_index_t_s].clone()
+                            x[b][mask_b] = x0_tmp.clone()
+                        elif alg == 'autoregressive':
+                            x0_tmp = torch.full_like(x[b][mask_b], mask_token_id, device=self.device, dtype=torch.long)
+                            # Unmask only the first mask position (left-to-right)
+                            x0_tmp[0] = x0_b[0].clone()
+                            x[b][mask_b] = x0_tmp.clone()
+                        elif alg in ['maskgit_plus', 'topk_margin', 'entropy']:
+                            assert number_transfer_tokens > 0, f"number_transfer_tokens {number_transfer_tokens} should be larger than 0"
+                            if alg_temp is None or alg_temp == 0:
+                                _, transfer_index = torch.topk(confidence_b, number_transfer_tokens)
+                            else:
+                                conf = confidence_b / alg_temp
+                                conf = F.softmax(conf, dim=-1)
+                                transfer_index = torch.multinomial(conf, num_samples=number_transfer_tokens)
+                            x0_tmp = torch.full_like(x0_b, mask_token_id, device=self.device, dtype=torch.long)
+                            x0_tmp[transfer_index] = x0_b[transfer_index].clone()
+                            x[b][mask_b] = x0_tmp.clone()
+                else:
+                    raise ValueError(f"Unknown decoding pipeline: {decoding_pipeline}")
 
             # this allows user-defined token control of the intermediate steps
             x = generation_tokens_hook_func(i, x, logits)
