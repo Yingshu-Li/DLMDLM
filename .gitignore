@@ -25,6 +25,10 @@ wandb/
 checkpoints/
 eval_output/
 
+# Data files
+llada_with_chexbert_labels.json
+training-code/data/
+
 # Environment
 .env
 venv/

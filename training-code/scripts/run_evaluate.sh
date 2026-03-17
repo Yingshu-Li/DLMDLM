@@ -32,7 +32,7 @@ run_eval() {
         --image-folder $IMAGE_FOLDER \
         --output-dir $OUTPUT_DIR \
         --exp-name $exp_name \
-        --max-new-tokens 100 \
+        --max-new-tokens 400 \
         --steps 75 \
         --batch-size $BATCH_SIZE \
         --alg origin \
@@ -51,7 +51,7 @@ run_eval() {
 # run_eval "$CKPT_DIR" "Dimple-7B"
 
 # LoRA DLM finetune
-run_eval "$CKPT_DIR" "lora-dlm-finetune_dual_corefindings1.2_step75_new110" "--lora-adapter /mnt/bn/tns-algo-search-my/yingshu.li/code/Dimple/training-code/output/Dimple-7B_llava_next_instruct_lr_0.0001_wd_0.0_bs_16_tt_dlm_cb11491b_seed_42_lora-dlm-finetune_dual_mask_corefindings/lora_adapter"
+run_eval "$CKPT_DIR" "lora-dlm-finetune_dual_corefindings1.2_step75_new400" "--lora-adapter /mnt/bn/tns-algo-search-my/yingshu.li/code/Dimple/training-code/output/Dimple-7B_llava_next_instruct_lr_0.0001_wd_0.0_bs_16_tt_dlm_cb11491b_seed_42_lora-dlm-finetune_dual_mask_corefindings/lora_adapter"
 
 # alg_p_threshold 是什么参数？
 # transition_mode 是什么参数
