@@ -439,6 +439,7 @@ class Dimple(lmms):
             self.timer.stop()
 
             generated_ids_trimmed = [out_ids[len(in_ids) :] for in_ids, out_ids in zip(input_ids, output.sequences)]
+
             self.timer.record_token_length(generated_ids_trimmed)
             answers = [
                 self.processor.tokenizer.decode(ids.tolist(), skip_special_tokens=True)

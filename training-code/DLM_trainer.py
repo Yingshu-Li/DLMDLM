@@ -33,6 +33,12 @@ class DLMTrainer(Trainer):
 
         self.dlm_args = dlm_args
 
+        # NCF progress head
+        if getattr(dlm_args, 'use_progress_head', False):
+            self.progress_loss_fn = nn.SmoothL1Loss(reduction='none')
+        else:
+            self.progress_loss_fn = None
+
         super().__init__(**kwargs)
 
     def transition(self, inputs, sigma, mask_token_id):
@@ -84,6 +90,8 @@ class DLMTrainer(Trainer):
         inputs["mask_locations"] = self.repeat_tensor_independent(inputs["mask_locations"], repeats = 2, dim=0)
         if core_mask is not None:
             inputs["core_mask_locations"] = self.repeat_tensor_independent(inputs["core_mask_locations"], repeats = 2, dim=0)
+        if inputs.get('progress_targets', None) is not None:
+            inputs["progress_targets"] = self.repeat_tensor_independent(inputs["progress_targets"], repeats = 2, dim=0)
         inputs["position_ids"] = self.repeat_tensor_independent(inputs["position_ids"], repeats = 2, dim=1)
         inputs["rope_deltas"] = self.repeat_tensor_independent(inputs["rope_deltas"], repeats = 2, dim=0)
 
@@ -126,14 +134,16 @@ class DLMTrainer(Trainer):
         
         masked_ids = input_ids == self.mask_token_id # 1 for masked token, 0 for unmasked token
         
-        logits = model(
+        outputs = model(
             input_ids=input_ids,
             attention_mask=inputs['attention_mask'],
             position_ids=inputs['position_ids'],
             pixel_values=inputs.get('pixel_values',None),
             image_grid_thw=inputs.get('image_grid_thw',None),
             rope_deltas=inputs['rope_deltas'],
-        ).logits
+        )
+        logits = outputs.logits
+        progress_preds = getattr(outputs, 'progress_logits', None)
 
         logits = logits[:,:-1]
 
@@ -147,8 +157,54 @@ class DLMTrainer(Trainer):
 
         logger.warning_once(f"loss is calculated with dsigma, {type(dsigma)}, {dsigma}")
         loss = dsigma * loss
+
         loss = loss[labels != -100]  # remove padding
         loss = loss.mean()  # mean loss
+
+        # --- NCF progress loss (before loss_rescale) ---
+        if self.progress_loss_fn is not None and progress_preds is not None:
+            progress_targets = inputs.get('progress_targets', None)
+            if progress_targets is not None:
+                valid_mask = (progress_targets >= 0)  # -1.0 = ignore
+
+                if valid_mask.any():
+                    valid_preds = progress_preds[valid_mask]
+                    valid_targets = progress_targets[valid_mask]
+
+                    p_loss_elements = self.progress_loss_fn(valid_preds, valid_targets)
+
+                    # Position weighting: w_i = 1 + α*(1-r_i)
+                    alpha = self.dlm_args.progress_position_alpha
+                    position_weights = 1.0 + alpha * (1.0 - valid_targets)
+                    p_loss_elements = p_loss_elements * position_weights
+
+                    # Per-sample diffusion timestep weighting: w(t) = 1 - sigma
+                    w_t_expanded = (1.0 - sigma).expand_as(progress_preds)
+                    valid_w_t = w_t_expanded[valid_mask]
+                    p_loss_elements = p_loss_elements * valid_w_t
+
+                    p_loss = p_loss_elements.mean()
+
+                    # Monotonic regularization: penalize r̂_{i+1} > r̂_i
+                    mono_violations = torch.clamp(
+                        progress_preds[:, 1:] - progress_preds[:, :-1], min=0)
+                    mono_valid = valid_mask[:, 1:] & valid_mask[:, :-1]
+                    if mono_valid.any():
+                        mono_loss = mono_violations[mono_valid].mean()
+                    else:
+                        mono_loss = torch.tensor(0.0, device=loss.device)
+
+                    loss = loss + self.dlm_args.progress_lambda * p_loss \
+                                + self.dlm_args.progress_mono_lambda * mono_loss
+
+                    # Log NCF metrics
+                    if self.state.global_step % self.args.logging_steps == 0:
+                        self.log({
+                            "ncf/progress_loss": p_loss.detach().item(),
+                            "ncf/mono_loss": mono_loss.detach().item(),
+                            "ncf/progress_loss_weighted": (self.dlm_args.progress_lambda * p_loss).detach().item(),
+                        })
+
         loss = loss * self.dlm_args.loss_rescale
 
         return (loss, None) if return_outputs else loss

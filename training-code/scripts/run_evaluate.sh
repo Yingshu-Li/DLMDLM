@@ -4,6 +4,7 @@
 #   bash scripts/run_evaluate.sh
 
 set -e
+python -m pip install transformers==4.57.1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
@@ -32,7 +33,7 @@ run_eval() {
         --image-folder $IMAGE_FOLDER \
         --output-dir $OUTPUT_DIR \
         --exp-name $exp_name \
-        --max-new-tokens 400 \
+        --max-new-tokens 100 \
         --steps 75 \
         --batch-size $BATCH_SIZE \
         --alg origin \
@@ -50,8 +51,8 @@ run_eval() {
 # # Pretrained Dimple-7B (baseline)
 # run_eval "$CKPT_DIR" "Dimple-7B"
 
-# LoRA DLM finetune
-run_eval "$CKPT_DIR" "lora-dlm-finetune_dual_corefindings1.2_step75_new400" "--lora-adapter /mnt/bn/tns-algo-search-my/yingshu.li/code/Dimple/training-code/output/Dimple-7B_llava_next_instruct_lr_0.0001_wd_0.0_bs_16_tt_dlm_cb11491b_seed_42_lora-dlm-finetune_dual_mask_corefindings/lora_adapter"
+# NCF + exp_decay
+run_eval "$CKPT_DIR" "lora-dlm-finetune_dual_corefindings1.2_ncf_step75_new100" "--lora-adapter /mnt/bn/tns-algo-search-my/yingshu.li/code/Dimple/training-code/output/Dimple-7B_llava_next_instruct_lr_0.0001_wd_0.0_bs_16_tt_dlm_40ce4e3f_seed_42_lora-dlm-finetune_dual_mask_corefindings_1.2_first_eos_only_ncf/lora_adapter"
 
 # alg_p_threshold 是什么参数？
 # transition_mode 是什么参数

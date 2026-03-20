@@ -80,6 +80,16 @@ def argparse():
     parser.add_argument("--max-grad-norm", type=float, default=1.0, help="Max gradient norm")
     parser.add_argument("--core-findings-boost", type=float, default=1.0, help="Multiplicative boost for core findings mask probability (1.0 = no boost)")
 
+    # NCF progress head
+    parser.add_argument("--use-progress-head", action='store_true', default=False, help="Enable the Normalized Completion Field auxiliary head")
+    parser.add_argument("--progress-lambda", type=float, default=0.1, help="Weight for progress loss")
+    parser.add_argument("--progress-mono-lambda", type=float, default=0.01, help="Weight for monotonic regularization")
+    parser.add_argument("--progress-position-alpha", type=float, default=1.0, help="Position weighting: w_i = 1 + alpha*(1-r_i)")
+    parser.add_argument("--progress-stop-alpha", type=float, default=0.5, help="Weight of P(EOS) in combined stop score")
+    parser.add_argument("--progress-stop-beta", type=float, default=0.5, help="Weight of (1-progress) in combined stop score")
+    parser.add_argument("--progress-stop-tau", type=float, default=0.4, help="Threshold for combined stop score")
+    parser.add_argument("--progress-stop-k", type=int, default=2, help="Consecutive window size for stop confirmation")
+
     # training: for saving, debugging, and others
     parser.add_argument("--debug", action="store_true", help="Debug mode")
     parser.add_argument("--trainer-type", type=str, default="dlm", help="dlm or autoregressive")
@@ -132,6 +142,8 @@ if __name__ == "__main__":
     HASH_STR += f"_transition_mode_{args.transition_mode}_mask_strategy_{args.mask_strategy}"
     if args.core_findings_boost != 1.0:
         HASH_STR += f"_cfboost_{args.core_findings_boost}"
+    if args.use_progress_head:
+        HASH_STR += f"_ncf_lambda_{args.progress_lambda}_mono_{args.progress_mono_lambda}_alpha_{args.progress_position_alpha}"
     OUTPUT_FOLDER = f"{args.model}_{args.dataset}_{args.stage}_lr_{args.learning_rate}_wd_{args.wd}_bs_{args.batch_size}_tt_{args.trainer_type}"
     OUTPUT_FOLDER += f"_{utils.stable_hash(HASH_STR)}_seed_{args.seed}"
     if args.mark:
@@ -278,6 +290,16 @@ if __name__ == "__main__":
     logger.info("LM Head Size: {} M".format(sum([np.prod(p.size()) for p in model.lm_head.parameters()])/1024/1024))
     logger.info("Projector size: {} M".format(sum([np.prod(p.size()) for p in model.img_projector.parameters()])/1024/1024))
 
+    # NCF progress head: create if not present
+    if args.use_progress_head:
+        model.config.use_progress_head = True
+        if not hasattr(model, 'progress_head') or model.progress_head is None:
+            import torch as _torch
+            model.progress_head = _torch.nn.Linear(model.config.hidden_size, 1, bias=True)
+            _torch.nn.init.normal_(model.progress_head.weight, std=0.01)
+            _torch.nn.init.zeros_(model.progress_head.bias)
+            logger.info("Created NCF progress_head (4097 params)")
+
     if args.stage == "instruct":
         if args.freeze_vision:
             for param in model.visual.parameters():
@@ -312,6 +334,11 @@ if __name__ == "__main__":
     else:
         raise NotImplementedError("Stage not implemented")
 
+    # NCF progress head: ensure trainable
+    if args.use_progress_head and hasattr(model, 'progress_head') and model.progress_head is not None:
+        for param in model.progress_head.parameters():
+            param.requires_grad = True
+
     logger.info("Model Trainable Params: {} M".format(sum([np.prod(p.size()) for p in model.parameters() if p.requires_grad])/1024/1024))
     logger.info("Model Non-Trainable Params: {} M".format(sum([np.prod(p.size()) for p in model.parameters() if not p.requires_grad])/1024/1024))
 
@@ -333,6 +360,9 @@ if __name__ == "__main__":
             target_modules = "all-linear"
         else:
             target_modules = args.lora_target_modules.split(",")
+        modules_to_save = ["img_projector"]
+        if args.use_progress_head:
+            modules_to_save.append("progress_head")
         lora_config = LoraConfig(
             r=args.lora_r,
             lora_alpha=args.lora_alpha,
@@ -340,7 +370,7 @@ if __name__ == "__main__":
             target_modules=target_modules,
             bias="none",
             task_type=TaskType.CAUSAL_LM,
-            modules_to_save=["img_projector"],
+            modules_to_save=modules_to_save,
         )
         # Ensure input embeddings have gradients for gradient checkpointing compatibility
         model.enable_input_require_grads()
@@ -365,6 +395,7 @@ if __name__ == "__main__":
         max_seq_length = args.max_seq_length,
         only_text = args.only_text,
         image_folder = args.image_folder,
+        use_progress_head = args.use_progress_head,
         )
 
     # The processed dataset will contain the following keys:
@@ -448,6 +479,14 @@ if __name__ == "__main__":
             loss_rescale=1/args.gradient_accumulation_steps if args.rescale_loss else 1,
             mask_strategy=args.mask_strategy,
             core_findings_boost=args.core_findings_boost,
+            use_progress_head=args.use_progress_head,
+            progress_lambda=args.progress_lambda,
+            progress_mono_lambda=args.progress_mono_lambda,
+            progress_position_alpha=args.progress_position_alpha,
+            progress_stop_alpha=args.progress_stop_alpha,
+            progress_stop_beta=args.progress_stop_beta,
+            progress_stop_tau=args.progress_stop_tau,
+            progress_stop_k=args.progress_stop_k,
         )
 
         trainer = DLMTrainer(

@@ -150,6 +150,19 @@ def main():
     model = DimpleModel.from_pretrained(args.ckpt, torch_dtype=torch.bfloat16)
     if args.lora_adapter:
         from peft import PeftModel
+        import json as _json
+        # Check if adapter has progress_head in modules_to_save
+        adapter_config_path = os.path.join(args.lora_adapter, "adapter_config.json")
+        if os.path.exists(adapter_config_path):
+            with open(adapter_config_path) as _f:
+                _adapter_cfg = _json.load(_f)
+            if "progress_head" in (_adapter_cfg.get("modules_to_save") or []):
+                # Create progress_head on base model before loading adapter
+                import torch.nn as _nn
+                model.config.use_progress_head = True
+                model.progress_head = _nn.Linear(model.config.hidden_size, 1, bias=True).to(dtype=torch.bfloat16)
+                if rank == 0:
+                    print("Created progress_head for NCF-trained adapter")
         if rank == 0:
             print(f"Loading LoRA adapter from {args.lora_adapter} ...")
         model = PeftModel.from_pretrained(model, args.lora_adapter)
@@ -226,6 +239,7 @@ def main():
                     alg_p_threshold=0.95,
                     use_original_confidence=True,
                     decoding_pipeline="dim",
+                    return_dict_in_generate=True,
                     **inputs,
                 )
 
@@ -234,8 +248,13 @@ def main():
             else:
                 generated_ids_batch = output[:, input_ids.shape[1]:]
 
+            # Collect NCF info if available
+            batch_ncf_info = getattr(output, 'ncf_info', None)
+
             for j in range(len(batch_items)):
                 predictions[j] = tokenizer.decode(generated_ids_batch[j], skip_special_tokens=True)
+                if batch_ncf_info and j < len(batch_ncf_info):
+                    predictions[f"ncf_{j}"] = batch_ncf_info[j]
 
         except Exception as e:
             # Fallback: process items individually
@@ -261,6 +280,7 @@ def main():
                             alg_p_threshold=0.95,
                             use_original_confidence=True,
                             decoding_pipeline="dim",
+                            return_dict_in_generate=True,
                             **inputs,
                         )
                     if hasattr(output, "sequences"):
@@ -268,6 +288,10 @@ def main():
                     else:
                         generated_ids = output[0][input_ids.shape[1]:]
                     predictions[j] = tokenizer.decode(generated_ids, skip_special_tokens=True)
+                    # Collect NCF info from fallback path
+                    fallback_ncf = getattr(output, 'ncf_info', None)
+                    if fallback_ncf and len(fallback_ncf) > 0:
+                        predictions[f"ncf_{j}"] = fallback_ncf[0]
                 except Exception as e2:
                     print(f"[Rank {rank}] Error on sample {global_idx}: {e2}")
                     predictions[j] = ""
@@ -286,6 +310,10 @@ def main():
                 "ground_truth_cleaned": clean_text(gt),
                 "prediction_cleaned": clean_text(prediction),
             }
+            # Add NCF info if available
+            ncf_data = predictions.get(f"ncf_{j}", None)
+            if ncf_data is not None:
+                result["ncf_info"] = ncf_data
             rank_fp.write(json.dumps(result, ensure_ascii=False) + "\n")
             num_written += 1
         rank_fp.flush()

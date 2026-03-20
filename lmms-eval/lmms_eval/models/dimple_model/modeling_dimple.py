@@ -107,6 +107,7 @@ class DimpleModelOutput(ModelOutput):
     hidden_states: Optional[Tuple[torch.FloatTensor]] = None
     attentions: Optional[Tuple[torch.FloatTensor]] = None
     rope_deltas: Optional[torch.LongTensor] = None
+    progress_logits: Optional[torch.FloatTensor] = None
 
 
 class DimpleRotaryEmbedding(nn.Module):
@@ -1420,6 +1421,14 @@ class DimpleModel(DimpleGenerationMixin, DimplePreTrainedModel):
         self.img_projector = DimpleMultiModalProjector(config)
         # self.padding_side = "left"  # set it to left by default, user can use setter to change padding_sides # not specified in dream
 
+        # Normalized Completion Field head
+        if getattr(config, 'use_progress_head', False):
+            self.progress_head = nn.Linear(config.hidden_size, 1, bias=True)
+            nn.init.normal_(self.progress_head.weight, std=0.01)
+            nn.init.zeros_(self.progress_head.bias)
+        else:
+            self.progress_head = None
+
         # Initialize weights and apply final processing
         self.post_init()
 
@@ -1733,6 +1742,11 @@ class DimpleModel(DimpleGenerationMixin, DimplePreTrainedModel):
         # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
         # logits = self.lm_head(hidden_states[:, -num_logits_to_keep:, :])
 
+        # Normalized Completion Field
+        progress_logits = None
+        if self.progress_head is not None:
+            progress_logits = self.progress_head(hidden_states).squeeze(-1)
+            progress_logits = torch.sigmoid(progress_logits)
 
         loss = None
         if labels is not None:
@@ -1766,6 +1780,7 @@ class DimpleModel(DimpleGenerationMixin, DimplePreTrainedModel):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             rope_deltas=rope_deltas,
+            progress_logits=progress_logits,
         )
 
     def prepare_inputs_for_generation(

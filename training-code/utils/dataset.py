@@ -180,18 +180,19 @@ def _find_core_token_mask(content, core_findings, tokenizer):
 class CustomizedDataProcessor:
 
     def __init__(
-        self, 
-        tokenizer, 
-        image_processor, 
+        self,
+        tokenizer,
+        image_processor,
         default_system="You are a helpful assistant.",
-        image_token="<|image_pad|>", 
-        image_placeholder="<image>", 
+        image_token="<|image_pad|>",
+        image_placeholder="<image>",
         stop_words= "<|im_end|>",
         ans_seq_length = -1,
         answer_padding_strategy = "fixed",
         max_seq_length = -1,
         only_text = False,
         image_folder = "",
+        use_progress_head = False,
     ):
         self.tokenizer = tokenizer
         self.image_processor = image_processor
@@ -204,6 +205,7 @@ class CustomizedDataProcessor:
         self.max_seq_length = max_seq_length
         self.text_only = only_text
         self.image_folder = image_folder
+        self.use_progress_head = use_progress_head
 
     def gen_2d_attention_mask(self, cut_offs):
         attn_mask = []
@@ -248,6 +250,7 @@ class CustomizedDataProcessor:
         input_ids = []
         labels = []
         mask_locations = []
+        progress_targets_list = []
 
         attn_cut_points = None
         previous_length = None
@@ -273,6 +276,8 @@ class CustomizedDataProcessor:
                 labels.append([-100] * len(ids))
                 mask_locations.append([0] * len(ids))
                 input_ids.append(ids)
+                if self.use_progress_head:
+                    progress_targets_list.append([-1.0] * len(ids))
 
             if role == "user":
                 formatted_content = f"\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n"
@@ -281,6 +286,8 @@ class CustomizedDataProcessor:
                 labels.append([-100] * len(ids))
                 mask_locations.append([0] * len(ids))
                 input_ids.append(ids)
+                if self.use_progress_head:
+                    progress_targets_list.append([-1.0] * len(ids))
 
             elif role == "assistant":
                 formatted_content = f"{content}"
@@ -290,56 +297,35 @@ class CustomizedDataProcessor:
                 has_core = item_core_findings and len(item_core_findings) > 0
 
                 if has_core:
-                    core_ids, core_mask_vals = _find_core_token_mask(
+                    content_ids, content_mask_vals = _find_core_token_mask(
                         formatted_content, item_core_findings, self.tokenizer)
                 else:
-                    core_ids = None
-                    core_mask_vals = None
+                    content_ids = self.tokenizer.encode(formatted_content, add_special_tokens=False)
+                    content_mask_vals = [1] * len(content_ids)
+
+                # Padding (baseline behavior)
+                tail_token_id = self.tokenizer.pad_token_id
+                tail_mask_val = 1
 
                 if self.answer_padding_strategy == "fixed":
                     if self.ans_seq_length > 0:
-                        if core_ids is not None:
-                            # Truncate/pad manually to preserve mask_vals alignment
-                            ids = core_ids[:self.ans_seq_length]
-                            m_vals = core_mask_vals[:self.ans_seq_length]
-                            pad_len = self.ans_seq_length - len(ids)
-                            if pad_len > 0:
-                                ids = ids + [self.tokenizer.pad_token_id] * pad_len
-                                m_vals = m_vals + [1] * pad_len
-                        else:
-                            ids = self.tokenizer.encode(
-                                formatted_content,
-                                add_special_tokens=False,
-                                padding = "max_length",
-                                truncation = True,
-                                max_length = self.ans_seq_length,
-                                padding_side = "right",
-                                )
-                            m_vals = [1] * len(ids)
+                        ids = content_ids[:self.ans_seq_length]
+                        m_vals = content_mask_vals[:self.ans_seq_length]
+                        pad_len = self.ans_seq_length - len(ids)
+                        if pad_len > 0:
+                            ids = ids + [tail_token_id] * pad_len
+                            m_vals = m_vals + [tail_mask_val] * pad_len
                     else:
                         logger.warning_once("ans_seq_length is not set, so no padding and truncation will be applied.")
-                        if core_ids is not None:
-                            ids = core_ids
-                            m_vals = core_mask_vals
-                        else:
-                            ids = self.tokenizer.encode(formatted_content, add_special_tokens=False)
-                            m_vals = [1] * len(ids)
+                        ids = content_ids
+                        m_vals = content_mask_vals
                 elif self.answer_padding_strategy == "dynamic":
-                    if core_ids is not None:
-                        ids = core_ids
-                        m_vals = core_mask_vals
-                    else:
-                        ids = self.tokenizer.encode(
-                            formatted_content,
-                            add_special_tokens=False,
-                            padding = False,
-                            truncation = False,
-                        )
-                        m_vals = [1] * len(ids)
+                    ids = content_ids
+                    m_vals = content_mask_vals
                     dynamic_length = random_exp_dynamic_padding(len(ids))
                     pad_len = dynamic_length - len(ids)
-                    ids = ids + [self.tokenizer.pad_token_id] * pad_len
-                    m_vals = m_vals + [1] * pad_len
+                    ids = ids + [tail_token_id] * pad_len
+                    m_vals = m_vals + [tail_mask_val] * pad_len
                 else:
                     raise ValueError(f"Unsupported answer padding strategy: {self.answer_padding_strategy}")
 
@@ -347,6 +333,20 @@ class CustomizedDataProcessor:
                 mask_locations.append(m_vals)
                 input_ids.append(ids)
 
+                # --- NCF progress targets ---
+                if self.use_progress_head:
+                    content_end_pos = len(content_ids)  # first padding position = EOS
+                    eos_pos_in_ids = min(content_end_pos, len(ids) - 1)
+                    if eos_pos_in_ids == 0:
+                        progress_targets_turn = [0.0] + [-1.0] * (len(ids) - 1)
+                    else:
+                        progress_targets_turn = []
+                        for pos in range(len(ids)):
+                            if pos <= eos_pos_in_ids:
+                                progress_targets_turn.append(max(0.0, 1.0 - pos / eos_pos_in_ids))
+                            else:
+                                progress_targets_turn.append(-1.0)
+                    progress_targets_list.append(progress_targets_turn)
 
             else:
                 raise NotImplementedError("Unexpected role: {}".format(role))
@@ -357,6 +357,8 @@ class CustomizedDataProcessor:
         input_ids = sum(input_ids, [])
         labels = sum(labels, [])
         mask_locations = sum(mask_locations, [])
+        if self.use_progress_head:
+            progress_targets = sum(progress_targets_list, [])
         attn_mask = None
         order_token = None
 
@@ -366,6 +368,8 @@ class CustomizedDataProcessor:
             input_ids = input_ids[:self.max_seq_length]
             labels = labels[:self.max_seq_length]
             mask_locations = mask_locations[:self.max_seq_length]
+            if self.use_progress_head:
+                progress_targets = progress_targets[:self.max_seq_length]
 
         inputs = {
                 "images": item["images"],
@@ -373,6 +377,8 @@ class CustomizedDataProcessor:
                 "labels": labels,
                 "mask_locations": mask_locations,
             }
+        if self.use_progress_head:
+            inputs["progress_targets"] = progress_targets
 
         logger.debug(f"processed inputs: {inputs.keys()}")
         return inputs
@@ -417,7 +423,7 @@ class CustomizedDataCollator(DataCollatorForSeq2Seq):
         mask_locations = features_ip_ms["labels"].clone()
         mask_locations = torch.clamp(mask_locations, min=0, max=2)  # -100 padding → 0
         if self.need_mask_location:
-            inputs["mask_locations"] = (mask_locations >= 1).bool()
+            inputs["mask_locations"] = (mask_locations >= 1).bool()  # 1,2 all maskable
             inputs["core_mask_locations"] = (mask_locations == 2).bool()
 
         inputs["position_ids"], inputs["rope_deltas"] = self.position_ids_function(
@@ -425,6 +431,18 @@ class CustomizedDataCollator(DataCollatorForSeq2Seq):
             image_grid_thw = inputs.get("image_grid_thw", None),
             attention_mask = inputs["attention_mask"],
         )
+
+        # NCF progress targets: float list, manual right-padding
+        if features[0].get("progress_targets") is not None:
+            assert self.tokenizer.padding_side == "right", \
+                "progress_targets manual padding assumes right-padding"
+            max_len = inputs["input_ids"].shape[1]
+            progress_batch = []
+            for f in features:
+                pt = f["progress_targets"]
+                pt = pt + [-1.0] * (max_len - len(pt))
+                progress_batch.append(pt[:max_len])
+            inputs["progress_targets"] = torch.tensor(progress_batch, dtype=torch.float32)
 
         for k in inputs.keys():
             inputs[k] = inputs[k].clone()

@@ -21,9 +21,12 @@ logs/
 # Training artifacts
 output/
 outputs/
+output_new/
 wandb/
 checkpoints/
 eval_output/
+eval_output_new/
+eval_output_ablation/
 
 # Data files
 llada_with_chexbert_labels.json

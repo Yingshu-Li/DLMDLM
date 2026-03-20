@@ -47,3 +47,51 @@ class DLMTrainingArguments:
             "help": "Multiplicative boost for core findings mask probability (1.0 = no boost)"
         },
     )
+    use_progress_head: Optional[bool] = field(
+        default=False,
+        metadata={
+            "help": "Enable the Normalized Completion Field (NCF) auxiliary head"
+        },
+    )
+    progress_lambda: Optional[float] = field(
+        default=0.1,
+        metadata={
+            "help": "Weight for progress loss (λ_p)"
+        },
+    )
+    progress_mono_lambda: Optional[float] = field(
+        default=0.01,
+        metadata={
+            "help": "Weight for monotonic regularization (λ_m)"
+        },
+    )
+    progress_position_alpha: Optional[float] = field(
+        default=1.0,
+        metadata={
+            "help": "Position weighting: w_i = 1 + alpha*(1-r_i). 0 disables."
+        },
+    )
+    progress_stop_alpha: Optional[float] = field(
+        default=0.5,
+        metadata={
+            "help": "Weight of P(EOS) in combined stop score (inference)"
+        },
+    )
+    progress_stop_beta: Optional[float] = field(
+        default=0.5,
+        metadata={
+            "help": "Weight of (1-progress) in combined stop score (inference)"
+        },
+    )
+    progress_stop_tau: Optional[float] = field(
+        default=0.4,
+        metadata={
+            "help": "Threshold for combined stop score (inference)"
+        },
+    )
+    progress_stop_k: Optional[int] = field(
+        default=2,
+        metadata={
+            "help": "Consecutive window size for stop confirmation (inference)"
+        },
+    )

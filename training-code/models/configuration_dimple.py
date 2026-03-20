@@ -110,10 +110,12 @@ class DimpleConfig(PretrainedConfig):
         attention_dropout=0.0,
         mask_token_id=151666,
         pad_token_id=151643,
+        im_end_token_id=151645,
         vision_config=None,
         rope_scaling=None,
         mrope_section=[16,24,24],
         full_attn_mask = True,
+        use_progress_head = False,
         **kwargs,
     ):
         if isinstance(vision_config, dict):
@@ -156,9 +158,11 @@ class DimpleConfig(PretrainedConfig):
         )
         self.mask_token_id = mask_token_id
         self.pad_token_id = pad_token_id
+        self.im_end_token_id = im_end_token_id
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
         self.vision_end_token_id = vision_end_token_id
         self.vision_start_token_id = vision_start_token_id
         self.vision_token_id = vision_token_id
         self.full_attn_mask = full_attn_mask
+        self.use_progress_head = use_progress_head
