@@ -30,7 +30,6 @@ eval_output_ablation/
 
 # Data files
 llada_with_chexbert_labels.json
-training-code/data/
 
 # Environment
 .env
